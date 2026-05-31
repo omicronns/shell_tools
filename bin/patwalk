@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+import os
+import sys
+import argparse
+
+# Set up command-line history tracking with Arrow Up/Down
+try:
+    import readline
+except ImportError:
+    try:
+        # Fallback for Windows environments
+        import pyreadline3 as readline
+    except ImportError:
+        readline = None
+
+def print_hexdump(data, start_offset):
+    """Helper function to print a clean hex + ASCII dump."""
+    for i in range(0, len(data), 16):
+        chunk = data[i:i+16]
+        offset = start_offset + i
+        
+        # Hex representation
+        hex_str = " ".join(f"{b:02x}" for b in chunk)
+        # Pad hex string if it's the last short line
+        if len(chunk) < 16:
+            hex_str += "   " * (16 - len(chunk))
+            
+        # ASCII representation
+        ascii_str = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
+        
+        print(f"0x{offset:08X}:  {hex_str:47s}  |{ascii_str}|")
+
+def print_interactive_help():
+    """Helper to print the interactive command menu."""
+    print("\n--- Available Commands ---")
+    print("  x [bytes] : Print hexdump of [bytes] starting at current position (default: 64)")
+    print("  e [bytes] : Find end of anomaly block, hexdump trailing [bytes] + 1 pattern (default: 64)")
+    print("  n         : Go to NEXT anomaly block (skips current anomaly until pattern syncs, then finds next break)")
+    print("  s [count] : Skip [count] pattern-length blocks forward (default: 1)")
+    print("  p [hex]   : Change the pattern to ignore to [hex]")
+    print("  r         : Walk backward to previous anomaly (or reset to start of file if none found)")
+    print("  h         : Print this help menu")
+    print("  q         : Quit / Stop scanning")
+    print("\n* Pressing [Enter] on an empty line repeats the LAST executed command.")
+    print("-" * 26)
+
+def interactive_scanner(file_path, pattern_hex):
+    try:
+        pattern = bytes.fromhex(pattern_hex)
+    except ValueError:
+        print("Error: Invalid hex pattern provided. Ensure it only contains valid hex characters.")
+        sys.exit(1)
+
+    pattern_len = len(pattern)
+    if pattern_len == 0:
+        print("Error: Pattern cannot be empty.")
+        sys.exit(1)
+
+    if not os.path.exists(file_path):
+        print(f"Error: File '{file_path}' not found.")
+        sys.exit(1)
+
+    print(f"Scanning '{file_path}'...")
+    print(f"Current Pattern length: {pattern_len} bytes")
+    print("Type 'h' at any prompt to see available commands.")
+    if readline:
+        print("Command history enabled (Use Up/Down arrows).")
+    print("-" * 60)
+
+    BACKWARD_BUFFER_SIZE = 1024 * 1024 
+
+    # Track the last used command line list to repeat on empty Enter
+    last_user_input = ['n']
+
+    with open(file_path, "rb") as f:
+        current_pos = 0
+        
+        while True:
+            f.seek(current_pos)
+            print(f"\n[i] Scanner stopped at offset: {current_pos} (0x{current_pos:X})")
+            
+            # Control sub-loop: Stay here until user executes a step navigation command
+            while True:
+                # Format the default string prompt using the last active command configuration
+                default_prompt_str = " ".join(last_user_input)
+                try:
+                    user_input = input(f"Action (x/e/n/s/p/r/h/q) [{default_prompt_str}]: ").strip().split()
+                except (KeyboardInterrupt, EOFError):
+                    print("\nExiting scanner.")
+                    return
+                
+                # If input is completely empty, clone the previous input string array
+                if not user_input:
+                    user_input = last_user_input
+                else:
+                    # Save the new input configuration as the sticky default for the next loops
+                    last_user_input = user_input
+                
+                cmd = user_input[0].lower()
+                
+                if cmd == 'q':
+                    print("Exiting scanner.")
+                    return
+                
+                elif cmd == 'h':
+                    print_interactive_help()
+                
+                elif cmd == 'x':
+                    num_bytes = 64
+                    if len(user_input) > 1 and user_input[1].isdigit():
+                        num_bytes = int(user_input[1])
+                    
+                    f.seek(current_pos)
+                    dump_data = f.read(num_bytes)
+                    print(f"\n--- Hexdump of {len(dump_data)} bytes at 0x{current_pos:X} ---")
+                    print_hexdump(dump_data, current_pos)
+                    print("-" * 50)
+
+                elif cmd == 'e':
+                    num_bytes = 64
+                    if len(user_input) > 1 and user_input[1].isdigit():
+                        num_bytes = int(user_input[1])
+                    
+                    print("Scanning forward to locate the end of this anomaly block...")
+                    f.seek(current_pos)
+                    sync_pos = None
+                    
+                    while True:
+                        check_pos = f.tell()
+                        sync_chunk = f.read(pattern_len)
+                        if not sync_chunk or sync_chunk == pattern:
+                            sync_pos = check_pos
+                            break
+                    
+                    dump_start = max(current_pos, sync_pos - num_bytes)
+                    actual_anomaly_bytes = sync_pos - dump_start
+                    
+                    f.seek(dump_start)
+                    total_to_read = actual_anomaly_bytes + (pattern_len if sync_chunk == pattern else 0)
+                    dump_data = f.read(total_to_read)
+                    
+                    print(f"\n--- End of Anomaly Block (Showing last {actual_anomaly_bytes} anomaly bytes + 1 pattern) ---")
+                    print_hexdump(dump_data, dump_start)
+                    print("-" * 50)
+
+                elif cmd == 'n':
+                    f.seek(current_pos)
+                    current_block = f.read(pattern_len)
+                    
+                    # PHASE 1: Skip past current anomaly block if parked inside one
+                    if current_block and current_block != pattern:
+                        print("Skipping out of the current anomaly block...")
+                        while True:
+                            sync_pos = f.tell()
+                            sync_chunk = f.read(pattern_len)
+                            if not sync_chunk:
+                                break
+                            if sync_chunk == pattern:
+                                f.seek(sync_pos)
+                                break
+                    
+                    # PHASE 2: Scan forward until we break pattern state again
+                    print("Scanning forward for the next pattern anomaly block...")
+                    should_refresh_prompt = False
+                    
+                    while True:
+                        scan_pos = f.tell()
+                        chunk = f.read(pattern_len)
+                        
+                        if not chunk:
+                            print("\nReached end of file. No more anomalies found.")
+                            current_pos = scan_pos
+                            should_refresh_prompt = True
+                            break
+                        
+                        if chunk != pattern:
+                            current_pos = scan_pos
+                            print(f"\n[!] Pattern broken at offset: {current_pos} (0x{current_pos:X})")
+                            should_refresh_prompt = True
+                            break
+                    
+                    if should_refresh_prompt:
+                        break 
+
+                elif cmd == 's':
+                    skip_count = 1
+                    if len(user_input) > 1 and user_input[1].isdigit():
+                        skip_count = int(user_input[1])
+                    
+                    current_pos += (skip_count * pattern_len)
+                    print(f"Skipped {skip_count} pattern-length(s).")
+                    break 
+
+                elif cmd == 'p':
+                    if len(user_input) < 2:
+                        new_hex = input("Enter new hex pattern: ").strip()
+                    else:
+                        new_hex = user_input[1].strip()
+
+                    try:
+                        new_pattern = bytes.fromhex(new_hex)
+                        if len(new_pattern) == 0:
+                            raise ValueError
+                        
+                        pattern = new_pattern
+                        pattern_len = len(pattern)
+                        print(f"Successfully changed pattern to: {new_hex.upper()} ({pattern_len} bytes)")
+                    except ValueError:
+                        print("Error: Invalid pattern. Change aborted. Retaining old pattern.")
+
+                elif cmd == 'r':
+                    print("Walking backward via memory buffers to locate previous anomaly block...")
+                    
+                    walk_pos = current_pos - pattern_len
+                    found_clean_zone = False
+                    found_prev_anomaly = False
+                    final_target_pos = None
+
+                    while walk_pos >= 0 and not found_prev_anomaly:
+                        raw_start = max(0, walk_pos - BACKWARD_BUFFER_SIZE)
+                        buf_start = (raw_start // pattern_len) * pattern_len
+                        buf_len = (walk_pos + pattern_len) - buf_start
+                        
+                        f.seek(buf_start)
+                        buffer_data = f.read(buf_len)
+                        rel_walk_pos = walk_pos - buf_start
+                        
+                        while rel_walk_pos >= 0:
+                            test_chunk = buffer_data[rel_walk_pos:rel_walk_pos + pattern_len]
+                            
+                            if not found_clean_zone:
+                                if test_chunk == pattern:
+                                    found_clean_zone = True
+                            else:
+                                if test_chunk != pattern:
+                                    found_prev_anomaly = True
+                                    final_target_pos = buf_start + rel_walk_pos
+                                    break
+                            
+                            rel_walk_pos -= pattern_len
+                            walk_pos -= pattern_len
+
+                    if not found_clean_zone or not found_prev_anomaly or final_target_pos is None:
+                        print("-> info: No older anomaly blocks found. Resetting to file beginning (Offset 0).")
+                        current_pos = 0
+                        break
+
+                    # Phase 3: Find the START of that previous anomaly block
+                    walk_pos = final_target_pos - pattern_len
+                    anomaly_start_pos = final_target_pos 
+                    
+                    while walk_pos >= 0:
+                        raw_start = max(0, walk_pos - BACKWARD_BUFFER_SIZE)
+                        buf_start = (raw_start // pattern_len) * pattern_len
+                        buf_len = (walk_pos + pattern_len) - buf_start
+                        
+                        f.seek(buf_start)
+                        buffer_data = f.read(buf_len)
+                        rel_walk_pos = walk_pos - buf_start
+                        
+                        hit_clean = False
+                        while rel_walk_pos >= 0:
+                            test_chunk = buffer_data[rel_walk_pos:rel_walk_pos + pattern_len]
+                            if test_chunk == pattern:
+                                anomaly_start_pos = buf_start + rel_walk_pos + pattern_len
+                                hit_clean = True
+                                break
+                            rel_walk_pos -= pattern_len
+                            walk_pos -= pattern_len
+                        
+                        if hit_clean:
+                            break
+                        if walk_pos < 0: 
+                            anomaly_start_pos = 0
+
+                    print(f"-> Found previous anomaly block! Rewinding to offset: {anomaly_start_pos} (0x{anomaly_start_pos:X})")
+                    current_pos = anomaly_start_pos
+                    break
+
+                else:
+                    print("Unknown command. Type 'h' for help.")
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="patwalk",
+        description="Scan a binary file for anomalies that break a repeated hex pattern."
+    )
+    parser.add_argument(
+        "file", 
+        help="Path to the binary file to scan"
+    )
+    parser.add_argument(
+        "pattern", 
+        help="Hexadecimal pattern to ignore (e.g., '00' or '00000000000000000000000000000000')"
+    )
+    
+    args = parser.parse_args()
+    interactive_scanner(args.file, args.pattern)
+
+if __name__ == "__main__":
+    main()
